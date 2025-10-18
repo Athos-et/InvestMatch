@@ -1,0 +1,595 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
+import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Badge } from "@/components/ui/badge";
+import { LineChart, Line, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import { motion } from "framer-motion";
+import { Globe2, Calculator, BookOpenCheck, LineChart as LineChartIcon, Sparkles, Plus, Trash2, Upload, Download, CheckCircle2, XCircle, Database, TrendingUp } from "lucide-react";
+
+// -------------------------------------------------------------
+// InvestMatch — Single-file React app (Tailwind + shadcn + Recharts)
+// Atualização: Cadastro + Aportes + Validação de meta ("no caminho certo?")
+// Cores: vermelho & dourado (amber) no tema
+// Integração de dados "ao vivo": BCB (SELIC/CDI/IPCA) e Ibovespa (brapi)
+// -------------------------------------------------------------
+
+// Helpers ------------------------------------------------------
+const BRL = (n:number) => n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+const pct = (n:number) => `${(n*100).toFixed(2)}%`;
+
+// Assumptions base (ajustáveis) -------------------------------
+const defaultAssumptions = {
+  "Tesouro Selic": 0.115,
+  "Tesouro IPCA+": 0.065 + 0.05,
+  "CDB Liquidez Diária": 0.112,
+  "LCI/LCA": 0.10,
+  "Multimercado": 0.13,
+  "Ações/ETFs Brasil": 0.15,
+  "ETFs Globais": 0.12,
+  "FIIs": 0.12,
+  "Previdência (PGBL/VGBL)": 0.10,
+  "Cripto (alta volatilidade)": 0.25,
+};
+
+// Tipos --------------------------------------------------------
+ type Pick = {
+  name: keyof typeof defaultAssumptions | string;
+  why: string;
+  pros: string[];
+  cons: string[];
+  liquidity: "alta" | "media" | "baixa";
+  risk: "conservador" | "moderado" | "arrojado";
+  expectedAnnual: number;
+};
+
+ type Cadastro = {
+  nome: string;
+  email?: string;
+  rendaMensal?: number;
+  objetivo?: string;
+  metaValor?: number; // alvo em R$
+  metaData?: string;  // yyyy-mm-dd
+};
+
+ type Aporte = {
+  data: string; // yyyy-mm-dd
+  valor: number;
+  categoria?: string; // ex.: Selic, Ações, etc.
+};
+
+// Universo de categorias --------------------------------------
+const CATEGORIES: Pick[] = [
+  { name: "Tesouro Selic", why: "Reserva de emergência e curto prazo.", pros:["Segurança do Tesouro","Liquidez D+0/D+1"], cons:["Menor retorno em ciclos de queda"], liquidity:"alta", risk:"conservador", expectedAnnual: defaultAssumptions["Tesouro Selic"] },
+  { name: "CDB Liquidez Diária", why: "Curto/médio prazo com resgate fácil.", pros:["Pode render >100% CDI"], cons:["IR regressivo","Risco bancário (FGC)"] , liquidity:"alta", risk:"conservador", expectedAnnual: defaultAssumptions["CDB Liquidez Diária"] },
+  { name: "LCI/LCA", why: "Médio prazo com isenção de IR.", pros:["FGC até limites","Isento IR"], cons:["Carência"], liquidity:"media", risk:"conservador", expectedAnnual: defaultAssumptions["LCI/LCA"] },
+  { name: "Tesouro IPCA+", why: "Proteção contra inflação (médio/longo).", pros:["Preserva poder de compra"], cons:["Oscila no curto prazo"], liquidity:"media", risk:"moderado", expectedAnnual: defaultAssumptions["Tesouro IPCA+"] },
+  { name: "FIIs", why: "Renda mensal e diversificação imobiliária.", pros:["Proventos recorrentes"], cons:["Oscilação de cota"], liquidity:"alta", risk:"moderado", expectedAnnual: defaultAssumptions["FIIs"] },
+  { name: "Multimercado", why: "Busca retorno acima do CDI.", pros:["Gestão ativa"], cons:["Taxas"], liquidity:"media", risk:"moderado", expectedAnnual: defaultAssumptions["Multimercado"] },
+  { name: "Ações/ETFs Brasil", why: "Crescimento de longo prazo.", pros:["Potencial de valorização"], cons:["Alta volatilidade"], liquidity:"alta", risk:"arrojado", expectedAnnual: defaultAssumptions["Ações/ETFs Brasil"] },
+  { name: "ETFs Globais", why: "Exposição externa e dólar.", pros:["Diversificação geográfica"], cons:["Risco cambial"], liquidity:"alta", risk:"moderado", expectedAnnual: defaultAssumptions["ETFs Globais"] },
+  { name: "Previdência (PGBL/VGBL)", why: "Planejamento tributário/sucessório.", pros:["Diferimento IR (PGBL)"], cons:["Taxas"], liquidity:"baixa", risk:"conservador", expectedAnnual: defaultAssumptions["Previdência (PGBL/VGBL)"] },
+  { name: "Cripto (alta volatilidade)", why: "Aposta assimétrica (pequena parcela).", pros:["Potencial alto"], cons:["Risco extremo"], liquidity:"alta", risk:"arrojado", expectedAnnual: defaultAssumptions["Cripto (alta volatilidade)"] },
+];
+
+// Funções financeiras -----------------------------------------
+function compoundFutureValue(initial:number, monthly:number, years:number, annualRate:number) {
+  const r = Math.pow(1 + annualRate, 1/12) - 1; // taxa mensal eq.
+  const n = years * 12;
+  const fvLump = initial * Math.pow(1 + r, n);
+  const fvAnnuity = monthly * ((Math.pow(1 + r, n) - 1) / r);
+  return fvLump + fvAnnuity;
+}
+
+function monthsBetween(from:string, to:string) {
+  const a = new Date(from); const b = new Date(to);
+  return (b.getFullYear()-a.getFullYear())*12 + (b.getMonth()-a.getMonth());
+}
+
+function requiredMonthlyToReach(target:number, initial:number, years:number, annualRate:number) {
+  const r = Math.pow(1 + annualRate, 1/12) - 1;
+  const n = years * 12;
+  // FV = initial*(1+r)^n + PMT*((1+r)^n - 1)/r  => PMT = (FV - initial*(1+r)^n)* r / ((1+r)^n - 1)
+  const top = target - initial * Math.pow(1 + r, n);
+  if (top <= 0) return 0;
+  return (top * r) / (Math.pow(1 + r, n) - 1);
+}
+
+// Dados ao vivo (BCB + brapi) ---------------------------------
+// Séries BCB (SGS): Selic diária=11, CDI diária=12, IPCA mensal=433
+// Docs/exemplos: dadosabertos.bcb.gov.br (SGS)
+async function fetchBCBSeriesLatest(series:number) {
+  const end = new Date();
+  const begin = new Date(); begin.setMonth(begin.getMonth()-3);
+  const fmt = (d:Date)=> d.toLocaleDateString('pt-BR');
+  const url = `https://api.bcb.gov.br/dados/serie/bcdata.sgs.${series}/dados?formato=json&dataInicial=${fmt(begin)}&dataFinal=${fmt(end)}`;
+  const res = await fetch(url);
+  const json = await res.json();
+  const last = json.at(-1);
+  return last ? { data: last.data, valor: parseFloat(last.valor.replace(',', '.')) } : null;
+}
+
+async function fetchIbov() {
+  // brapi: ^BVSP — sem token para uso leve; para produção, defina BRAPI_TOKEN em .env e adicione ?token=...
+  const token = (typeof process !== 'undefined' && (process as any).env?.NEXT_PUBLIC_BRAPI_TOKEN) ? `?token=${(process as any).env.NEXT_PUBLIC_BRAPI_TOKEN}` : '';
+  const res = await fetch(`https://brapi.dev/api/quote/^BVSP${token}`);
+  const json = await res.json();
+  const item = json?.results?.[0];
+  return item ? { price: item.regularMarketPrice, change: item.regularMarketChangePercent, time: item.regularMarketTime } : null;
+}
+
+// Component ----------------------------------------------------
+export default function InvestMatchApp() {
+  // Estado de perfil/assumptions já existente
+  const [goal, setGoal] = useState("reserva");
+  const [risk, setRisk] = useState("conservador");
+  const [horizon, setHorizon] = useState(3);
+  const [liquidity, setLiquidity] = useState("alta");
+  const [initial, setInitial] = useState(5000);
+  const [monthly, setMonthly] = useState(800);
+  const [includeCrypto, setIncludeCrypto] = useState(false);
+  const [notes, setNotes] = useState("");
+  const [assumptions, setAssumptions] = useState(defaultAssumptions);
+
+  // Cadastro & Aportes ----------------------------------------
+  const [cadastro, setCadastro] = useState<Cadastro>(()=> {
+    if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('im_cadastro');
+      return raw ? JSON.parse(raw) : { nome: "" };
+    }
+    return { nome: "" };
+  });
+  const [aportes, setAportes] = useState<Aporte[]>(()=>{
+    if (typeof window !== 'undefined') {
+      const raw = localStorage.getItem('im_aportes');
+      return raw ? JSON.parse(raw) : [];
+    }
+    return [];
+  });
+  useEffect(()=>{ if (typeof window !== 'undefined') localStorage.setItem('im_cadastro', JSON.stringify(cadastro)); }, [cadastro]);
+  useEffect(()=>{ if (typeof window !== 'undefined') localStorage.setItem('im_aportes', JSON.stringify(aportes)); }, [aportes]);
+
+  // Dados ao vivo ---------------------------------------------
+  const [liveSelic, setLiveSelic] = useState<{data:string, valor:number}|null>(null);
+  const [liveCDI, setLiveCDI] = useState<{data:string, valor:number}|null>(null);
+  const [liveIPCA, setLiveIPCA] = useState<{data:string, valor:number}|null>(null);
+  const [liveIbov, setLiveIbov] = useState<{price:number, change:number, time:number}|null>(null);
+
+  useEffect(()=>{
+    // Buscar em paralelo
+    Promise.all([
+      fetchBCBSeriesLatest(11),  // Selic diária
+      fetchBCBSeriesLatest(12),  // CDI diária
+      fetchBCBSeriesLatest(433), // IPCA mensal
+      fetchIbov(),               // Ibovespa
+    ]).then(([selic, cdi, ipca, ibov])=>{
+      setLiveSelic(selic); setLiveCDI(cdi); setLiveIPCA(ipca); setLiveIbov(ibov);
+    }).catch(()=>{});
+  }, []);
+
+  // Filtro/Recomendações --------------------------------------
+  const filteredUniverse = useMemo(() => {
+    return CATEGORIES.filter(p => includeCrypto ? true : p.name !== "Cripto (alta volatilidade)");
+  }, [includeCrypto]);
+
+  function scorePick(p:Pick, risk:string, horizon:number, liquidity:string) {
+    let score = 0;
+    if (risk === p.risk) score += 3; else if (risk === "moderado" && p.risk !== "arrojado") score += 2;
+    if ((horizon <= 2 && p.liquidity === "alta") || (horizon >= 5 && p.liquidity !== "baixa")) score += 2;
+    if (liquidity === p.liquidity) score += 2;
+    score += (assumptions[p.name as keyof typeof assumptions] ?? p.expectedAnnual) * 10;
+    return score;
+  }
+
+  const topPicks = useMemo(() => {
+    return filteredUniverse
+      .map(p => ({ ...p, expectedAnnual: assumptions[p.name as keyof typeof assumptions] ?? p.expectedAnnual, score: scorePick(p, risk, horizon, liquidity) }))
+      .sort((a,b) => b.score - a.score)
+      .slice(0,5);
+  }, [filteredUniverse, assumptions, risk, horizon, liquidity]);
+
+  const chartData = useMemo(() => {
+    const points = Array.from({ length: horizon + 1 }, (_, y) => {
+      const obj:any = { ano: y };
+      topPicks.slice(0,3).forEach(p => { obj[p.name] = compoundFutureValue(initial, monthly, y, p.expectedAnnual); });
+      return obj;
+    });
+    return points;
+  }, [horizon, initial, monthly, topPicks]);
+
+  // Lógica "no caminho certo?" --------------------------------
+  const hojeISO = new Date().toISOString().slice(0,10);
+  const totalAportado = useMemo(()=>aportes.reduce((s,a)=> s + (a.valor||0), 0), [aportes]);
+
+  const metaInfo = useMemo(()=>{
+    if (!cadastro.metaValor || !cadastro.metaData) return null;
+    const mesesTotal = Math.max(1, monthsBetween(hojeISO, cadastro.metaData));
+    const mesesPassados = Math.max(0, monthsBetween(hojeISO, hojeISO)); // 0
+    const progressoEsperadoLinear = (mesesPassados / mesesTotal) * (cadastro.metaValor || 0);
+    const esperadoComJuros = compoundFutureValue(initial, monthly, Math.max(0, monthsBetween(hojeISO, cadastro.metaData)/12), assumptions["Tesouro Selic"]);
+    return { mesesTotal, progressoEsperadoLinear, esperadoComJuros };
+  }, [cadastro.metaValor, cadastro.metaData, initial, monthly, assumptions]);
+
+  const onTrack = useMemo(()=>{
+    if (!metaInfo || !cadastro.metaValor) return null;
+    // Critério simples: aportes ≥ 85% do esperado linear até hoje (proxy) OU projeção a 12m atinge a meta
+    const okLinear = totalAportado >= 0.85 * metaInfo.progressoEsperadoLinear;
+    const anosRestantes = cadastro.metaData ? (monthsBetween(hojeISO, cadastro.metaData)/12) : 0;
+    const projTop = topPicks[0] ? compoundFutureValue(initial + totalAportado, monthly, Math.max(0, anosRestantes), topPicks[0].expectedAnnual) : 0;
+    const okProjec = projTop >= (cadastro.metaValor || 0);
+    return { okLinear, okProjec, projTop };
+  }, [metaInfo, cadastro.metaValor, cadastro.metaData, totalAportado, initial, monthly, topPicks]);
+
+  // Import/Export CSV -----------------------------------------
+  function exportAportesCSV() {
+    const header = 'data,valor,categoria
+';
+    const body = aportes.map(a=>`${a.data},${a.valor},${a.categoria||''}`).join('
+');
+    const blob = new Blob([header+body], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'aportes.csv'; a.click(); URL.revokeObjectURL(url);
+  }
+
+  function importAportesFromCSV(file: File) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result||'');
+      const rows = text.trim().split(/
+?
+/).slice(1);
+      const parsed: Aporte[] = rows.map(r=>{ const [data, valor, categoria] = r.split(','); return { data, valor: Number(valor), categoria }; });
+      setAportes(prev=>[...prev, ...parsed]);
+    };
+    reader.readAsText(file);
+  }
+
+  // UI ---------------------------------------------------------
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-red-50 to-amber-50">
+      <header className="sticky top-0 z-10 backdrop-blur bg-white/70 border-b">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-6 h-6 text-red-600" />
+            <h1 className="text-xl font-semibold">InvestMatch</h1>
+            <Badge className="ml-2 bg-amber-500 text-white">Beta</Badge>
+          </div>
+          <div className="text-xs sm:text-sm text-slate-500 flex items-center gap-3">
+            <span className="inline-flex items-center gap-1"><Database className="w-4 h-4"/>Dados ao vivo:</span>
+            <span className="rounded-md px-2 py-1 bg-red-100 text-red-700">Selic: {liveSelic ? pct(liveSelic.valor/100) : '—'}</span>
+            <span className="rounded-md px-2 py-1 bg-amber-100 text-amber-700">CDI: {liveCDI ? pct(liveCDI.valor/100) : '—'}</span>
+            <span className="rounded-md px-2 py-1 bg-amber-50 text-amber-700">IPCA (m): {liveIPCA ? pct(liveIPCA.valor/100) : '—'}</span>
+            <span className="rounded-md px-2 py-1 bg-slate-100 text-slate-700">IBOV: {liveIbov ? `${liveIbov.price.toFixed(0)} (${liveIbov.change.toFixed(2)}%)` : '—'}</span>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6 grid md:grid-cols-5 gap-6">
+        {/* Painel Esquerdo */}
+        <motion.section initial={{opacity:0, y:8}} animate={{opacity:1, y:0}} transition={{duration:0.4}} className="md:col-span-2">
+          <Card className="shadow-sm border-amber-200">
+            <CardContent className="p-4 space-y-4">
+              <h2 className="text-lg font-semibold mb-1">Seu perfil</h2>
+
+              <div className="p-3 rounded-xl bg-amber-50 border">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label className="text-sm">Nome</Label>
+                    <Input value={cadastro.nome} onChange={e=>setCadastro({...cadastro, nome: e.target.value})} className="mt-1"/>
+                  </div>
+                  <div>
+                    <Label className="text-sm">E-mail</Label>
+                    <Input value={cadastro.email||''} onChange={e=>setCadastro({...cadastro, email: e.target.value})} className="mt-1"/>
+                  </div>
+                  <div>
+                    <Label className="text-sm">Renda mensal</Label>
+                    <Input type="number" value={cadastro.rendaMensal||''} onChange={e=>setCadastro({...cadastro, rendaMensal: Number(e.target.value)})} className="mt-1"/>
+                  </div>
+                  <div>
+                    <Label className="text-sm">Objetivo</Label>
+                    <Input value={cadastro.objetivo||''} onChange={e=>setCadastro({...cadastro, objetivo: e.target.value})} className="mt-1" placeholder="ex.: Aposentadoria, casa, reserva"/>
+                  </div>
+                  <div>
+                    <Label className="text-sm">Meta (R$)</Label>
+                    <Input type="number" value={cadastro.metaValor||''} onChange={e=>setCadastro({...cadastro, metaValor: Number(e.target.value)})} className="mt-1"/>
+                  </div>
+                  <div>
+                    <Label className="text-sm">Data da meta</Label>
+                    <Input type="date" value={cadastro.metaData||''} onChange={e=>setCadastro({...cadastro, metaData: e.target.value})} className="mt-1"/>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <Label className="text-sm">Objetivo principal (assistente)</Label>
+                <Select value={goal} onValueChange={setGoal}>
+                  <SelectTrigger className="mt-1"><SelectValue placeholder="Escolha" /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="reserva">Reserva de emergência</SelectItem>
+                    <SelectItem value="curto">Curto (≤ 2 anos)</SelectItem>
+                    <SelectItem value="medio">Médio (3–5 anos)</SelectItem>
+                    <SelectItem value="longo">Longo (≥ 6 anos)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-sm">Perfil de risco</Label>
+                  <Select value={risk} onValueChange={setRisk}>
+                    <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="conservador">Conservador</SelectItem>
+                      <SelectItem value="moderado">Moderado</SelectItem>
+                      <SelectItem value="arrojado">Arrojado</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label className="text-sm">Horizonte (anos)</Label>
+                  <Input type="number" min={1} max={40} value={horizon} onChange={e=>setHorizon(Math.max(1, Number(e.target.value)||1))} className="mt-1" />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-sm">Liquidez desejada</Label>
+                  <Select value={liquidity} onValueChange={setLiquidity}>
+                    <SelectTrigger className="mt-1"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="alta">Alta (D+0/D+1)</SelectItem>
+                      <SelectItem value="media">Média</SelectItem>
+                      <SelectItem value="baixa">Baixa</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex items-center gap-3 mt-6">
+                  <Switch id="crypto" checked={includeCrypto} onCheckedChange={setIncludeCrypto} />
+                  <Label htmlFor="crypto">Incluir cripto (alto risco)</Label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-sm">Aporte inicial (R$)</Label>
+                  <Input type="number" value={initial} onChange={e=>setInitial(Math.max(0, Number(e.target.value)||0))} className="mt-1" />
+                </div>
+                <div>
+                  <Label className="text-sm">Aporte mensal (R$)</Label>
+                  <Input type="number" value={monthly} onChange={e=>setMonthly(Math.max(0, Number(e.target.value)||0))} className="mt-1" />
+                </div>
+              </div>
+
+              <div>
+                <Label className="text-sm">Observações</Label>
+                <Textarea value={notes} onChange={e=>setNotes(e.target.value)} placeholder="Preferências, bancos, restrições" className="mt-1" />
+              </div>
+
+              <div className="text-xs text-slate-500 leading-relaxed">
+                <p>⚠️ Projeções são educacionais, não recomendação. Confirme taxas, regras e tributos nas fontes oficiais.</p>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Tabela de Aportes */}
+          <Card className="mt-6 shadow-sm border-red-200">
+            <CardContent className="p-4 space-y-3">
+              <h3 className="font-semibold flex items-center gap-2 text-red-700"><TrendingUp className="w-5 h-5"/>Cadastro de Aportes</h3>
+              <div className="flex items-center gap-2 text-sm">
+                <Input type="date" id="d-apo" className="max-w-[140px]" defaultValue={new Date().toISOString().slice(0,10)} />
+                <Input type="number" id="v-apo" placeholder="Valor (R$)" className="max-w-[160px]" />
+                <Input id="c-apo" placeholder="Categoria (opcional)" className="max-w-[200px]" />
+                <Button className="bg-red-600 hover:bg-red-700" onClick={()=>{
+                  const data = (document.getElementById('d-apo') as HTMLInputElement).value;
+                  const valor = Number((document.getElementById('v-apo') as HTMLInputElement).value);
+                  const categoria = (document.getElementById('c-apo') as HTMLInputElement).value;
+                  if (!data || !valor) return;
+                  setAportes(prev=>[...prev, { data, valor, categoria }]);
+                  (document.getElementById('v-apo') as HTMLInputElement).value='';
+                  (document.getElementById('c-apo') as HTMLInputElement).value='';
+                }}><Plus className="w-4 h-4 mr-1"/>Adicionar</Button>
+                <label className="inline-flex items-center gap-2 text-slate-600 cursor-pointer">
+                  <Upload className="w-4 h-4"/>
+                  <span>Importar CSV</span>
+                  <input type="file" accept=".csv" className="hidden" onChange={(e)=>{ const f=e.target.files?.[0]; if (f) importAportesFromCSV(f); }} />
+                </label>
+                <Button variant="outline" onClick={exportAportesCSV}><Download className="w-4 h-4 mr-1"/>Exportar CSV</Button>
+              </div>
+
+              <div className="overflow-x-auto border rounded-xl">
+                <table className="min-w-full text-sm">
+                  <thead className="bg-amber-100">
+                    <tr>
+                      <th className="text-left px-3 py-2">Data</th>
+                      <th className="text-left px-3 py-2">Valor</th>
+                      <th className="text-left px-3 py-2">Categoria</th>
+                      <th className="text-right px-3 py-2">Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {aportes.length===0 && (
+                      <tr><td colSpan={4} className="px-3 py-4 text-center text-slate-500">Sem registros de aporte ainda.</td></tr>
+                    )}
+                    {aportes.map((a,idx)=> (
+                      <tr key={idx} className="border-t">
+                        <td className="px-3 py-2">{a.data}</td>
+                        <td className="px-3 py-2">{BRL(a.valor)}</td>
+                        <td className="px-3 py-2">{a.categoria||'—'}</td>
+                        <td className="px-3 py-2 text-right">
+                          <Button size="icon" variant="ghost" onClick={()=> setAportes(prev=> prev.filter((_,i)=> i!==idx))}><Trash2 className="w-4 h-4 text-red-600"/></Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="font-medium">Total aportado:</span>
+                <Badge className="bg-amber-500">{BRL(totalAportado)}</Badge>
+                {onTrack && (
+                  <span className="inline-flex items-center gap-1 ml-auto">
+                    { (onTrack.okLinear || onTrack.okProjec) ? (
+                      <><CheckCircle2 className="w-5 h-5 text-green-600"/> <span className="text-green-700">Você está no caminho certo</span></>
+                    ) : (
+                      <><XCircle className="w-5 h-5 text-red-600"/> <span className="text-red-700">Atenção: ajuste aportes/meta</span></>
+                    )}
+                  </span>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+        </motion.section>
+
+        {/* Painel Direito */}
+        <motion.section initial={{opacity:0, y:8}} animate={{opacity:1, y:0}} transition={{duration:0.4}} className="md:col-span-3">
+          <Tabs defaultValue="recom" className="w-full">
+            <TabsList className="grid grid-cols-4">
+              <TabsTrigger value="recom">Recomendações</TabsTrigger>
+              <TabsTrigger value="calc">Projeção</TabsTrigger>
+              <TabsTrigger value="pesquisa">Pesquisa</TabsTrigger>
+              <TabsTrigger value="status">Status da Meta</TabsTrigger>
+            </TabsList>
+
+            {/* Recomendações */}
+            <TabsContent value="recom" className="mt-4 space-y-4">
+              <Card className="shadow-sm">
+                <CardContent className="p-4">
+                  <h3 className="font-semibold mb-2">Top sugestões para você</h3>
+                  <div className="grid gap-3">
+                    {topPicks.map((p, i) => (
+                      <div key={p.name} className="p-3 border rounded-xl hover:shadow-sm transition">
+                        <div className="flex items-start justify-between">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm text-slate-500">#{i+1}</span>
+                              <h4 className="text-base font-semibold">{p.name}</h4>
+                              <Badge className={p.risk==='conservador'? 'bg-amber-600' : p.risk==='moderado'? 'bg-red-600' : 'bg-red-800'}>{p.risk}</Badge>
+                              <Badge variant="outline">Liquidez {p.liquidity}</Badge>
+                              <Badge variant="outline">{(p.expectedAnnual*100).toFixed(1)}% a.a.</Badge>
+                            </div>
+                            <p className="text-sm text-slate-600 mt-1">{p.why}</p>
+                          </div>
+                          <div className="text-right">
+                            <div className="text-xs text-slate-500">Em {horizon} anos (com seus aportes):</div>
+                            <div className="text-base font-semibold">{BRL(compoundFutureValue(initial, monthly, horizon, p.expectedAnnual))}</div>
+                          </div>
+                        </div>
+                        <div className="mt-2 grid md:grid-cols-2 gap-2 text-sm">
+                          <div>
+                            <div className="text-slate-500 mb-1">Prós</div>
+                            <ul className="list-disc list-inside space-y-1">{p.pros.map((x,idx)=>(<li key={idx}>{x}</li>))}</ul>
+                          </div>
+                          <div>
+                            <div className="text-slate-500 mb-1">Contras</div>
+                            <ul className="list-disc list-inside space-y-1">{p.cons.map((x,idx)=>(<li key={idx}>{x}</li>))}</ul>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* Projeção */}
+            <TabsContent value="calc" className="mt-4 space-y-4">
+              <Card className="shadow-sm">
+                <CardContent className="p-4">
+                  <h3 className="font-semibold mb-2 flex items-center gap-2"><LineChartIcon className="w-5 h-5"/>Projeção comparativa</h3>
+                  <div className="h-72">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={chartData}>
+                        <XAxis dataKey="ano" />
+                        <YAxis tickFormatter={(v)=>BRL(v)} width={90} />
+                        <Tooltip formatter={(v:number)=>BRL(v)} labelFormatter={(l)=>`${l} ano(s)`} />
+                        <Legend />
+                        {topPicks.slice(0,3).map((p)=> (
+                          <Line key={p.name} type="monotone" dataKey={p.name} dot={false} strokeWidth={2} />
+                        ))}
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* Pesquisa */}
+            <TabsContent value="pesquisa" className="mt-4 space-y-4">
+              <Card className="shadow-sm">
+                <CardContent className="p-4 space-y-3">
+                  <h3 className="font-semibold flex items-center gap-2"><Globe2 className="w-5 h-5"/>Fontes confiáveis</h3>
+                  <ul className="grid sm:grid-cols-2 gap-2 text-sm">
+                    <li><a className="underline text-red-700" href="https://www.bcb.gov.br/estabilidadefinanceira" target="_blank" rel="noreferrer">Banco Central do Brasil — estabilidade financeira</a></li>
+                    <li><a className="underline text-red-700" href="https://www.tesourodireto.com.br/" target="_blank" rel="noreferrer">Tesouro Direto — títulos públicos</a></li>
+                    <li><a className="underline text-red-700" href="https://www.gov.br/cvm/pt-br" target="_blank" rel="noreferrer">CVM — regulação e alertas</a></li>
+                    <li><a className="underline text-red-700" href="https://www.b3.com.br/" target="_blank" rel="noreferrer">B3 — ações, ETFs e FIIs</a></li>
+                    <li><a className="underline text-red-700" href="https://www2.cetip.com.br/ConsultarTaxaDi/" target="_blank" rel="noreferrer">CDI — consulta</a></li>
+                    <li><a className="underline text-red-700" href="https://www.anbima.com.br/pt_br/informar/indices/ima-geral.htm" target="_blank" rel="noreferrer">ANBIMA — índices de renda fixa</a></li>
+                  </ul>
+                </CardContent>
+              </Card>
+            </TabsContent>
+
+            {/* Status da Meta */}
+            <TabsContent value="status" className="mt-4 space-y-4">
+              <Card className="shadow-sm">
+                <CardContent className="p-4 space-y-2">
+                  <h3 className="font-semibold">Você está no caminho certo?</h3>
+                  {!cadastro.metaValor || !cadastro.metaData ? (
+                    <p className="text-sm text-slate-600">Preencha o valor e a data da sua meta no painel esquerdo.</p>
+                  ) : (
+                    <div className="grid sm:grid-cols-2 gap-3 text-sm">
+                      <div className="p-3 rounded-xl bg-amber-50 border">
+                        <div className="text-slate-500">Meta</div>
+                        <div className="font-semibold">{BRL(cadastro.metaValor)} até {new Date(cadastro.metaData).toLocaleDateString('pt-BR')}</div>
+                        <div className="text-slate-500 mt-2">Total aportado</div>
+                        <div className="font-semibold">{BRL(totalAportado)}</div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-red-50 border">
+                        <div className="text-slate-500">Projeção (Top 1)</div>
+                        <div className="font-semibold">{onTrack ? BRL(onTrack.projTop) : '—'}</div>
+                        <div className="mt-2">Status: {onTrack && ((onTrack.okLinear || onTrack.okProjec) ? <span className="inline-flex items-center gap-1 text-green-700"><CheckCircle2 className="w-5 h-5"/>No caminho certo</span> : <span className="inline-flex items-center gap-1 text-red-700"><XCircle className="w-5 h-5"/>Ajuste necessário</span>)}</div>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              <Card className="shadow-sm">
+                <CardContent className="p-4 space-y-2">
+                  <h3 className="font-semibold">Quanto aportar para atingir a meta?</h3>
+                  {!cadastro.metaValor || !cadastro.metaData ? (
+                    <p className="text-sm text-slate-600">Defina meta e data no painel esquerdo.</p>
+                  ) : (
+                    (()=>{
+                      const anos = Math.max(0, monthsBetween(hojeISO, cadastro.metaData)/12);
+                      const taxa = topPicks[0]?.expectedAnnual ?? assumptions["Tesouro Selic"];
+                      const req = requiredMonthlyToReach(cadastro.metaValor||0, initial + totalAportado, anos, taxa);
+                      return (
+                        <div className="text-sm">
+                          <p>Com taxa esperada de <strong>{(taxa*100).toFixed(2)}% a.a.</strong>, você precisará aportar mensalmente <strong>{BRL(req)}</strong> para tentar alcançar a meta.</p>
+                          <p className="text-slate-500">Dica: se o valor for muito alto, considere estender o prazo, aumentar aportes ou mesclar ativos com maior retorno <em>(maior risco)</em>.</p>
+                        </div>
+                      );
+                    })()
+                  )}
+                </CardContent>
+              </Card>
+            </TabsContent>
+          </Tabs>
+        </motion.section>
+      </main>
+
+      <footer className="max-w-6xl mx-auto px-4 pb-8 text-center text-xs text-slate-500">
+        <p>© {new Date().getFullYear()} InvestMatch — uso educacional. Não constitui recomendação de investimento.</p>
+        <p className="mt-1">SELIC/CDI/IPCA via BCB (SGS) e IBOV via brapi.</p>
+      </footer>
+    </div>
+  );
+}
